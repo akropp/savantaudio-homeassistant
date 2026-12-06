@@ -150,7 +150,7 @@ async def async_setup_entry(
         device_registry = dr.async_get(hass)
         entity_registry = er.async_get(hass)
 
-        device_registry.async_get_or_create(
+        switch_device = device_registry.async_get_or_create(
             config_entry_id=config_entry.entry_id,
             identifiers={(DOMAIN, switch.attributes['sn'])},
             manufacturer="Savant",
@@ -177,6 +177,7 @@ async def async_setup_entry(
                             extra[CONF_NAME],
                             switch_name=config.get(CONF_NAME),
                             default_source=extra.get(DEFAULT_SOURCE, None),
+                            via_device_id=switch_device.id,
                         )
                     known_zones.append(zonedevice)
                     devices.append(zonedevice)
@@ -191,10 +192,14 @@ async def async_setup_entry(
         unknown_zones = [zone for zone in known_zones if zone.switch.attributes['sn'] == sn and zone.unique_id not in device_ids]
         for zone in unknown_zones:
             known_zones.remove(zone)
-            device = device_registry.async_get_device(zone.device_info["identifiers"])
+            # async_get_device is deprecated; look the zone device up by its
+            # identifier within this config entry.
+            device = device_registry.async_get_device_by_identifier(
+                (DOMAIN, zone.unique_id), config_entry.entry_id
+            )
             if device is not None:
                 device_registry.async_remove_device(device.id)
-            _LOGGER.debug(f'Removed Zone Device id={device.id}, name={zone.name}')
+                _LOGGER.debug(f'Removed Zone Device id={device.id}, name={zone.name}')
 
     except OSError:
         _LOGGER.error("Unable to connect to Savant Audio Switch at %s:%d", host, port)
@@ -291,7 +296,8 @@ class SavantAudioZone(MediaPlayerEntity):
         output,
         zone_name: str = None,
         switch_name: str = None,
-        default_source: int = None
+        default_source: int = None,
+        via_device_id: str = None,
     ):
         """Initialize the SAVANTAUDIO Receiver."""
         self._switch = switch
@@ -306,6 +312,7 @@ class SavantAudioZone(MediaPlayerEntity):
         self._switch.add_callback(_output_updated)
         self._switch_name = switch_name if switch_name is not None else f'{switch.model}'
         self._default_source = default_source
+        self._via_device_id = via_device_id
 
         self._attr_unique_id = (
             f"{switch.attributes['sn']}_{output.number}"
@@ -365,7 +372,7 @@ class SavantAudioZone(MediaPlayerEntity):
 
     @property
     def device_info(self):
-        return {
+        info = {
             "identifiers": {
                 # Serial numbers are unique identifiers within a specific domain
                 (DOMAIN, self.unique_id)
@@ -375,8 +382,14 @@ class SavantAudioZone(MediaPlayerEntity):
             "model": str(self._switch.model),
             "sw_version": self._switch.attributes['fwrev'],
             "hw_version": self._switch.attributes['rev'],
-            "via_device": (DOMAIN, self._switch.attributes['sn']),
         }
+        # via_device is deprecated (removed in HA 2027.8) in favour of the device
+        # registry id of the parent device.
+        if self._via_device_id is not None:
+            info["via_device_id"] = self._via_device_id
+        else:
+            info["via_device"] = (DOMAIN, self._switch.attributes['sn'])
+        return info
 
     @property
     def switch(self):
