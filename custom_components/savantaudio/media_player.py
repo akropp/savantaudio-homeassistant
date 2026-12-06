@@ -22,7 +22,11 @@ from homeassistant.const import (
     STATE_ON,
 )
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryError,
+    HomeAssistantError,
+    PlatformNotReady,
+)
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -135,8 +139,12 @@ async def async_setup_entry(
         switch = sa.Switch(host=host, port=port)
         try:
             await switch.connect()
-        except:
-            raise HomeAssistantError
+        except Exception as err:
+            # PlatformNotReady makes Home Assistant retry with backoff instead of
+            # leaving the zones missing until a manual reload.
+            raise PlatformNotReady(
+                f"Unable to connect to Savant Audio Switch at {host}:{port}: {err!r}"
+            ) from err
 
         # add device for switch
         device_registry = dr.async_get(hass)
@@ -292,7 +300,7 @@ class SavantAudioZone(MediaPlayerEntity):
         async def _output_updated(event: str, obj):
             if event == 'output-updated' and obj.number == self._output.number:
                 await self._sync_output()
-            elif event == 'link-updated' and obj[1] == self._output.number:
+            elif event == 'link-changed' and obj[0] == self._output.number:
                 await self._sync_link()
 
         self._switch.add_callback(_output_updated)
@@ -397,7 +405,11 @@ class SavantAudioZone(MediaPlayerEntity):
     def source(self):
         """Return the current source source of the device."""
         if self._current_source is not None:
-            return self._source_mapping[self._current_source]
+            # The switch may be linked to an input that isn't enabled/named in the
+            # options; fall back to a generic name rather than raising.
+            return self._source_mapping.get(
+                self._current_source, f"Source {self._current_source}"
+            )
         else:
             return None
 
@@ -449,7 +461,7 @@ class SavantAudioZone(MediaPlayerEntity):
 
     async def async_volume_down(self):
         """Decrease volume by 1 step."""
-        if self._output.volume > 38:
+        if self._output.volume > -38:
             await self._output.set_volume(self._output.volume - 1)
 
     async def async_mute_volume(self, mute):
@@ -489,7 +501,7 @@ class SavantAudioZone(MediaPlayerEntity):
                 stereo = False
             elif m == 'passthru':
                 passthru = True
-        await self._output.set_mono(~stereo)
+        await self._output.set_mono(not stereo)
         await self._output.set_passthru(passthru)
 
     async def async_join_players(self, group_members: list[str]) -> None:
@@ -499,7 +511,7 @@ class SavantAudioZone(MediaPlayerEntity):
         }
 
         for other_player in group_members:
-            if other := zone_ids.get(other_player) and other._switch.host == self._switch.host:
+            if (other := zone_ids.get(other_player)) and other._switch.host == self._switch.host:
                 await other.async_select_source(self.source)
             else:
                 _LOGGER.info(
