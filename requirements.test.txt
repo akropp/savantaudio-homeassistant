@@ -1,2 +1,2 @@
 pytest-homeassistant-custom-component
-savantaudio-client==1.0.1
+savantaudio-client==1.0.2

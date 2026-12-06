@@ -17,8 +17,8 @@ def auto_enable_custom_integrations(enable_custom_integrations):
     yield
 
 
-async def fake_send(self, command: str):
-    """Stand in for savantaudio.client.Connection.send with canned replies."""
+def fake_replies(command: str):
+    """Return the canned replies of the fake switch for a command."""
     match = re.match(r"([a-z\-]+?)(\d+)?(?:[:.](.*))?$", command)
     name, num, arg = match.group(1), match.group(2), match.group(3)
     if command == "fwrev":
@@ -33,7 +33,8 @@ async def fake_send(self, command: str):
     elif name == "switch-get":
         yield f"switch{num}.{FAKE_LINKS.get(int(num), 1)}"
     elif name == "switch-set":
-        yield f"switch{num}.{0 if arg == 'disconnect' else arg}"
+        FAKE_LINKS[int(num)] = 0 if arg == "disconnect" else int(arg)
+        yield f"switch{num}.{FAKE_LINKS[int(num)]}"
     elif name == "ainput-trim-get":
         yield f"ainput-trim{num}:0dB"
     elif name == "ainput-conf-get":
@@ -53,6 +54,17 @@ async def fake_send(self, command: str):
         yield f"{name.replace('-set', '')}{num}:{arg}"
     else:
         raise AssertionError(f"unexpected command: {command}")
+
+
+async def fake_send(self, command: str):
+    """Stand in for savantaudio.client.Connection.send with canned replies.
+
+    Like the real connection, the lock is held while replies are yielded, so a
+    reply handler that sends another command deadlocks here too.
+    """
+    async with self._lock:
+        for reply in fake_replies(command):
+            yield reply
 
 
 @pytest.fixture(autouse=True)

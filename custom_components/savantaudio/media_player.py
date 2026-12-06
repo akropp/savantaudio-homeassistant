@@ -179,6 +179,7 @@ async def async_setup_entry(
                             default_source=extra.get(DEFAULT_SOURCE, None),
                             via_device_id=switch_device.id,
                         )
+                    await zonedevice.async_sync_initial()
                     known_zones.append(zonedevice)
                     devices.append(zonedevice)
                     device_ids.append(zonedevice.unique_id)
@@ -203,7 +204,9 @@ async def async_setup_entry(
 
     except OSError:
         _LOGGER.error("Unable to connect to Savant Audio Switch at %s:%d", host, port)
-    async_add_entities(devices, True)
+    # State was populated from the refresh done by switch.connect(); polling every
+    # zone again here would queue dozens of commands behind one connection.
+    async_add_entities(devices, False)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -307,7 +310,12 @@ class SavantAudioZone(MediaPlayerEntity):
             if event == 'output-updated' and obj.number == self._output.number:
                 await self._sync_output()
             elif event == 'link-changed' and obj[0] == self._output.number:
-                await self._sync_link()
+                # This runs while the switch connection lock is held (we are
+                # inside the reply handler of another command), so it must not
+                # send anything to the switch: use the cached link only.
+                self._sync_link()
+                if self.hass is not None:
+                    self.async_write_ha_state()
 
         self._switch.add_callback(_output_updated)
         self._switch_name = switch_name if switch_name is not None else f'{switch.model}'
@@ -327,6 +335,7 @@ class SavantAudioZone(MediaPlayerEntity):
             sources = DEFAULT_SOURCES
         self.set_sources(sources)
         self._current_source = None
+        self._last_source = None
         self._attributes = {}
         self._volume = 0
         self._mute = False
@@ -340,9 +349,11 @@ class SavantAudioZone(MediaPlayerEntity):
     def set_name(self, name: str):
         self._attr_name = name
 
-    async def _sync_link(self):
-        self._current_source = await self._switch.get_link(self._output.number)
+    def _sync_link(self):
+        """Update source and power state from the switch's cached links (no I/O)."""
+        self._current_source = self._switch.links.get(self._output.number)
         if self._current_source is not None:
+            self._last_source = self._current_source
             self._pwstate = STATE_ON
         else:
             self._pwstate = STATE_OFF
@@ -368,7 +379,12 @@ class SavantAudioZone(MediaPlayerEntity):
         await self._output.refresh()
         await self._switch.refresh_link(self._output.number)
         await self._sync_output()
-        await self._sync_link()
+        self._sync_link()
+
+    async def async_sync_initial(self):
+        """Populate state from the refresh already done by switch.connect() (no I/O)."""
+        await self._sync_output()
+        self._sync_link()
 
     @property
     def device_info(self):
@@ -484,19 +500,20 @@ class SavantAudioZone(MediaPlayerEntity):
     async def async_turn_on(self):
         """Turn the media player on."""
         if self._pwstate == STATE_OFF:
-            if self._current_source is not None:
-                await self._switch.link(self._output.number, self._current_source)
-            elif self._default_source is not None:
-                await self._switch.link(self._output.number, self._default_source)
-                self._current_source = self._default_source
-            self._pwstate = STATE_ON
+            # Prefer the source that was playing (or selected) before the zone
+            # was turned off, then the configured default.
+            source = self._current_source or self._last_source or self._default_source
+            if source is not None:
+                await self._switch.link(self._output.number, source)
+                self._current_source = self._last_source = source
+                self._pwstate = STATE_ON
 
     async def async_select_source(self, source):
         """Set the source source."""
         if source is not None:
             if source in self._source_list:
                 source = self._reverse_mapping[source]
-            self._current_source = source
+            self._current_source = self._last_source = source
             if self._pwstate == STATE_ON:
                 await self._switch.link(self._output.number, source)
         else:

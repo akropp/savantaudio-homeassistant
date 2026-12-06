@@ -125,3 +125,28 @@ async def test_disabled_zone_is_removed(hass):
     assert zone_ids(hass) == ["media_player.savant_kitchen"]
     devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
     assert sorted(device.name for device in devices) == ["Kitchen", "Savant"]
+
+
+async def test_link_changes_update_state(hass):
+    """Source and power changes are reflected at once and survive off/on.
+
+    The fake connection holds its lock while replies are handled, as the real
+    one does, so this hangs if a link-change handler talks to the switch.
+    """
+    await setup_entry(hass)
+    target = {"entity_id": "media_player.savant_kitchen"}
+
+    async def call(service, **data):
+        await hass.services.async_call(
+            "media_player", service, {**target, **data}, blocking=True
+        )
+        return hass.states.get("media_player.savant_kitchen")
+
+    state = await call("select_source", source="TV")
+    assert (state.state, state.attributes["source"]) == ("on", "TV")
+
+    state = await call("turn_off")
+    assert state.state == "off"
+
+    state = await call("turn_on")
+    assert (state.state, state.attributes["source"]) == ("on", "TV")
