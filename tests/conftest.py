@@ -1,62 +1,63 @@
 """Global fixtures for savantaudio integration."""
-# Fixtures allow you to replace functions with a Mock object. You can perform
-# many options via the Mock to reflect a particular behavior from the original
-# function that you want to see without going through the function's actual logic.
-# Fixtures can either be passed into tests as parameters, or if autouse=True, they
-# will automatically be used across all tests.
-#
-# Fixtures that are defined in conftest.py are available across all tests. You can also
-# define fixtures within a particular test file to scope them locally.
-#
-# pytest_homeassistant_custom_component provides some fixtures that are provided by
-# Home Assistant core. You can find those fixture definitions here:
-# https://github.com/MatthewFlamm/pytest-homeassistant-custom-component/blob/master/pytest_homeassistant_custom_component/common.py
-#
-# See here for more info: https://docs.pytest.org/en/latest/fixture.html (note that
-# pytest includes fixtures OOB which you can use as defined on this page)
+import re
 from unittest.mock import patch
 
 import pytest
 
 pytest_plugins = "pytest_homeassistant_custom_component"
 
-
-# This fixture enables loading custom integrations in all tests.
-# Remove to enable selective use of this fixture
-# @pytest.fixture(autouse=True)
-# async def auto_enable_custom_integrations(enable_custom_integrations):
-#     """Enable custom integrations."""
-#     return
+# Output number -> input number reported by the fake switch. Outputs that are
+# not listed report input 1. Tests may modify this; it is reset after each test.
+FAKE_LINKS: dict = {}
 
 
-# This fixture is used to prevent HomeAssistant from attempting to create and dismiss persistent
-# notifications. These calls would fail without this fixture since the persistent_notification
-# integration is never loaded during a test.
-@pytest.fixture(name="skip_notifications", autouse=True)
-def skip_notifications_fixture():
-    """Skip notification calls."""
-    with patch("homeassistant.components.persistent_notification.async_create"), patch(
-        "homeassistant.components.persistent_notification.async_dismiss"
-    ):
-        yield
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations):
+    """Enable loading custom integrations in all tests."""
+    yield
 
 
-# This fixture, when used, will result in calls to async_get_data to return None. To have the call
-# return a value, we would add the `return_value=<VALUE_TO_RETURN>` parameter to the patch call.
-@pytest.fixture(name="bypass_get_data")
-def bypass_get_data_fixture():
-    """Skip calls to get data from API."""
-    with patch("savantaudio.client.Switch.connect"):
-        yield
+async def fake_send(self, command: str):
+    """Stand in for savantaudio.client.Connection.send with canned replies."""
+    match = re.match(r"([a-z\-]+?)(\d+)?(?:[:.](.*))?$", command)
+    name, num, arg = match.group(1), match.group(2), match.group(3)
+    if command == "fwrev":
+        yield "fwrevPrimary; 1.2.3"
+    elif command == "fpga-rev":
+        yield "fpga-rev7"
+    elif command == "status":
+        yield (
+            "statusAPI1.0; pn=PN1; sn=SN123; rev=A; ready=yes; "
+            "Standalone-Audio-Switch-With-Delay"
+        )
+    elif name == "switch-get":
+        yield f"switch{num}.{FAKE_LINKS.get(int(num), 1)}"
+    elif name == "switch-set":
+        yield f"switch{num}.{0 if arg == 'disconnect' else arg}"
+    elif name == "ainput-trim-get":
+        yield f"ainput-trim{num}:0dB"
+    elif name == "ainput-conf-get":
+        yield f"ainput-conf{num}:coaxial"
+    elif name == "aoutput-vol-get":
+        yield f"aoutput-vol{num}:-10dB"
+    elif name == "aoutput-conf-get":
+        yield f"aoutput-conf{num}:processed"
+    elif name == "aoutput-mute-get":
+        yield f"aoutput-mute{num}:off"
+    elif name == "aoutput-mono-get":
+        yield f"aoutput-mono{num}:off"
+    elif name == "aoutput-delayboth-get":
+        yield f"aoutput-delayleft{num}:0ms"
+        yield f"aoutput-delayright{num}:0ms"
+    elif "-set" in name:
+        yield f"{name.replace('-set', '')}{num}:{arg}"
+    else:
+        raise AssertionError(f"unexpected command: {command}")
 
 
-# In this fixture, we are forcing calls to async_get_data to raise an Exception. This is useful
-# for exception handling.
-@pytest.fixture(name="error_on_get_data")
-def error_get_data_fixture():
-    """Simulate error when retrieving data from API."""
-    with patch(
-        "savantaudio.client.Switch.connect",
-        side_effect=Exception,
-    ):
-        yield
+@pytest.fixture(autouse=True)
+def fake_switch():
+    """Replace the switch's TCP connection with canned replies."""
+    with patch("savantaudio.client.Connection.send", fake_send):
+        yield FAKE_LINKS
+    FAKE_LINKS.clear()
